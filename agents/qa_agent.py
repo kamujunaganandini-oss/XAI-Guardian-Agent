@@ -1,7 +1,9 @@
-"""Insight Q&A Agent — answers business questions with RAG context."""
+"""Insight Q&A Agent — answers business questions with RAG context + api_guard."""
 import os
 import pandas as pd
 import anthropic
+from agents.api_guard import guard
+from agents.demo_cache import get_answer as demo_answer, is_demo_mode
 
 
 class InsightQAAgent:
@@ -13,25 +15,44 @@ class InsightQAAgent:
         df: pd.DataFrame,
         semantic_model: dict,
         chat_history: list,
-        rag_context: str = "",          # ← injected by orchestrator
+        rag_context: str = "",
+        uid: str = "",
+        ip:  str = "",
     ) -> dict:
         logs = [f"Processing question: {question[:80]}"]
 
-        schema       = self._describe_schema(df, semantic_model)
-        sample       = df.head(3).to_string(index=False)
+        schema        = self._describe_schema(df, semantic_model)
+        sample        = df.head(3).to_string(index=False)
         pandas_result = self._try_pandas(question, df, semantic_model)
         logs.append(f"Pandas result: {str(pandas_result)[:100]}")
 
+        # ── Demo mode bypass ──────────────────────────────────────────────
+        if is_demo_mode():
+            ans = demo_answer(question)
+            logs.append("Demo mode — pre-baked answer returned")
+            return {"answer": ans, "logs": logs}
+
+        # ── Guard check ───────────────────────────────────────────────────
+        allowed, reason = guard.check(uid=uid, ip=ip)
+        if not allowed:
+            logs.append(f"Blocked: {reason}")
+            return {"answer": reason, "logs": logs, "limit_hit": True}
+
+        # ── Cache lookup ──────────────────────────────────────────────────
+        cache_key = guard.make_key(f"qa|{question}|{rag_context[:200]}")
+        cached    = guard.get_cache(cache_key)
+        if cached:
+            logs.append("Cache hit — no API call made")
+            return {"answer": cached.get("text", ""), "logs": logs, "cached": True}
+
+        # ── Build prompt ──────────────────────────────────────────────────
         history_str = "\n".join(
-            [f"User: {h['q']}\nAssistant: {h['a']}" for h in chat_history[-6:]]
+            f"User: {h['q']}\nAssistant: {h['a']}" for h in chat_history[-6:]
         )
-
         rag_section = (
-            f"\n\nRelevant retrieved context (use this to answer follow-up questions):\n{rag_context}"
-            if rag_context.strip() else ""
+            f"\n\nRelevant retrieved context:\n{rag_context}" if rag_context.strip() else ""
         )
-
-        prompt = f"""You are a precise business data analyst. You have access to a dataset with this schema:
+        prompt = f"""You are a precise business data analyst. Dataset schema:
 
 {schema}
 
@@ -41,22 +62,23 @@ Sample rows:
 Recent conversation:
 {history_str}
 
-Data query result for the current question: {pandas_result}
+Data query result: {pandas_result}
 
 User question: {question}
 
 Rules:
 1. Only answer based on the data provided. NEVER invent numbers.
 2. If data is missing, say: "I do not have [X] in this dataset."
-3. Use the retrieved context above to answer follow-up questions about anomalies or previous findings.
-4. When the user says "that anomaly", "that drop", "those results" — refer to the retrieved context and conversation history.
-5. Keep answers concise and business-focused (2-4 sentences max).
-6. Format numbers clearly (e.g., 1,234.56, 15.3%).
+3. Use retrieved context for follow-up questions about anomalies.
+4. Keep answers concise and business-focused (2–4 sentences max).
+5. Format numbers clearly (e.g., 1,234.56, 15.3%).
 
 Answer:"""
 
         answer = self._call_claude(prompt)
-        logs.append("Answer generated")
+        guard.record_call()
+        guard.set_cache(cache_key, {"text": answer})
+        logs.append("Answer generated via Claude API")
         return {"answer": answer, "logs": logs}
 
     def _call_claude(self, prompt: str) -> str:
@@ -64,7 +86,7 @@ Answer:"""
             api_key = os.getenv("ANTHROPIC_API_KEY")
             if not api_key:
                 raise RuntimeError("ANTHROPIC_API_KEY not set")
-            client = anthropic.Anthropic(api_key=api_key)
+            client   = anthropic.Anthropic(api_key=api_key)
             response = client.messages.create(
                 model="claude-sonnet-4-20250514",
                 max_tokens=400,
